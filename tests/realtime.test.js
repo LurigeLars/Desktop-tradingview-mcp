@@ -13,6 +13,8 @@ import {
   filterSnapshotsBySymbols,
   selectSnapshotsForWorkerEntries,
   requiredStudiesPresent,
+  classifySnapshotFailure,
+  classifySnapshotException,
 } from '../src/core/realtime.js';
 
 const target = { id: 'stalled-chart', url: 'https://www.tradingview.com/chart/test/' };
@@ -551,4 +553,38 @@ test('extended session worker does not silently read regular or nonworker candle
   const personal = {...worker,target_id:'personal',metadata:{chart_session:'extended'}};
   assert.equal(selectSnapshotsForWorkerEntries([entry],[worker,personal]).unmatched.length,1);
   assert.equal(selectSnapshotsForWorkerEntries([entry],[{...worker,metadata:{chart_session:'extended'}},personal]).snapshots[0].target_id,'worker');
+});
+
+test('session-pinned worker survives rotated CDP target id via its persisted chart id', () => {
+  const entry = { handle:'nvda', symbol:'NASDAQ:NVDA', timeframe:'1', groups:['session:extended'],
+    assignment:{target_id:'old-target',chart_id:'layout6',pane_index:0} };
+  const pane = { target_id:'new-target',chart_id:'layout6',pane_index:0,resolved_symbol:'NASDAQ:NVDA',resolution:'1',metadata:{chart_session:'extended'} };
+  const personal = { ...pane, target_id:'personal', chart_id:'mine' };
+  const picked = selectSnapshotsForWorkerEntries([entry],[personal,pane]);
+  assert.equal(picked.unmatched.length,0);
+  assert.equal(picked.snapshots[0].target_id,'new-target');
+  // A duplicate tab of the same layout is ambiguous and fails closed.
+  const dup = selectSnapshotsForWorkerEntries([entry],[pane,{...pane,target_id:'dup-target'}]);
+  assert.equal(dup.unmatched[0].reason,'ambiguous_resident_match');
+  // Wrong pane content in the same layout still never matches.
+  assert.equal(selectSnapshotsForWorkerEntries([entry],[{...pane,metadata:{chart_session:'regular'}}]).unmatched.length,1);
+});
+
+test('failed snapshots carry a stable error code', () => {
+  const base = { success:false, target_count:2, missing_handles:[], missing_groups:[], unmatched_worker_entries:[],
+    ambiguous_symbols:[], missing:[], failed_count:0, errors:[] };
+  assert.equal(classifySnapshotFailure({...base,success:true}),undefined);
+  assert.equal(classifySnapshotFailure({...base,target_count:0}),'NO_CHART_TARGETS');
+  assert.equal(classifySnapshotFailure({...base,missing_groups:['x']}),'WORKER_SELECTION_UNKNOWN');
+  assert.equal(classifySnapshotFailure({...base,unmatched_worker_entries:[{reason:'not_resident'}]}),'WORKER_NOT_RESIDENT');
+  assert.equal(classifySnapshotFailure({...base,unmatched_worker_entries:[{reason:'not_resident'},{reason:'ambiguous_resident_match'}]}),'WORKER_AMBIGUOUS');
+  assert.equal(classifySnapshotFailure({...base,missing:['AAPL']}),'SYMBOL_NOT_RESIDENT');
+  assert.equal(classifySnapshotFailure({...base,ambiguous_symbols:['MU']}),'SYMBOL_AMBIGUOUS');
+  assert.equal(classifySnapshotFailure({...base,failed_count:1}),'PANE_READ_FAILED');
+  assert.equal(classifySnapshotFailure({...base,errors:[{error:'x'}]}),'TARGET_READ_FAILED');
+  assert.equal(classifySnapshotFailure(base),'NO_MATCHING_PANES');
+  assert.equal(classifySnapshotException(new Error('bars must be an integer between 1 and 100')),'INVALID_ARGUMENT');
+  assert.equal(classifySnapshotException(new Error('DTV topology mutation lock timed out after 60000ms while waiting for "x".')),'TOPOLOGY_LOCK_TIMEOUT');
+  assert.equal(classifySnapshotException(new Error('CDP target list failed (HTTP 500)')),'CDP_UNAVAILABLE');
+  assert.equal(classifySnapshotException(new Error('boom')),'HANDLER_EXCEPTION');
 });

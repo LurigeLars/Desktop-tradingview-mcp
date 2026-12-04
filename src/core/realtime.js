@@ -239,15 +239,23 @@ export function selectSnapshotsForWorkerEntries(entries, snapshots) {
       entry?.assignment?.pane_index != null
       && (entry?.assignment?.target_id != null || entry?.assignment?.chart_id != null)
     ) {
-      candidates = available.filter(({ snapshot, index }) => {
-        if (claimed.has(index)) return false;
-        const identityMatches = entry.assignment.target_id != null
-          ? String(snapshot.target_id || '') === String(entry.assignment.target_id)
-          : String(snapshot.chart_id || '') === String(entry.assignment.chart_id);
-        return identityMatches
-          && Number(snapshot.pane_index) === Number(entry.assignment.pane_index)
-          && contentMatches(snapshot);
-      });
+      const assignedPane = (identityMatches) => available.filter(({ snapshot, index }) =>
+        !claimed.has(index)
+        && identityMatches(snapshot)
+        && Number(snapshot.pane_index) === Number(entry.assignment.pane_index)
+        && contentMatches(snapshot));
+      if (entry.assignment.target_id != null) {
+        candidates = assignedPane(snapshot =>
+          String(snapshot.target_id || '') === String(entry.assignment.target_id));
+      }
+      // CDP target IDs rotate when TradingView restarts; the persisted layout's
+      // chart ID does not. Same layout + same pane + same content is the same
+      // assignment. A duplicate tab of the layout yields two candidates and
+      // fails closed as ambiguous below.
+      if (!candidates.length && entry.assignment.chart_id != null) {
+        candidates = assignedPane(snapshot =>
+          String(snapshot.chart_id || '') === String(entry.assignment.chart_id));
+      }
     }
 
     // A session-pinned worker may not silently fall back to another chart.
@@ -631,6 +639,38 @@ export async function readTarget(target, options, {
   }
 }
 
+const INVALID_ARGUMENT_MESSAGES = [
+  'mode must be',
+  'bars must be',
+  'stale_after_ms must be',
+  'Use either symbols or worker handles/groups',
+];
+
+/** Stable, telemetry-safe code for an exception thrown by realtime_snapshot. */
+export function classifySnapshotException(error) {
+  const message = String(error?.message || error || '');
+  if (INVALID_ARGUMENT_MESSAGES.some(prefix => message.startsWith(prefix))) return 'INVALID_ARGUMENT';
+  if (message.startsWith('DTV topology mutation lock timed out')) return 'TOPOLOGY_LOCK_TIMEOUT';
+  if (message.startsWith('CDP target list failed') || error?.name === 'TimeoutError'
+    || error?.cause?.code === 'ECONNREFUSED' || message === 'fetch failed') return 'CDP_UNAVAILABLE';
+  return 'HANDLER_EXCEPTION';
+}
+
+/** Stable code for the first reason a completed snapshot is not success. */
+export function classifySnapshotFailure(response) {
+  if (response.success) return undefined;
+  if (!response.target_count) return 'NO_CHART_TARGETS';
+  if (response.missing_handles.length || response.missing_groups.length) return 'WORKER_SELECTION_UNKNOWN';
+  const unmatched = response.unmatched_worker_entries;
+  if (unmatched.some(entry => entry.reason === 'ambiguous_resident_match')) return 'WORKER_AMBIGUOUS';
+  if (unmatched.length) return 'WORKER_NOT_RESIDENT';
+  if (response.ambiguous_symbols.length) return 'SYMBOL_AMBIGUOUS';
+  if (response.missing.length) return 'SYMBOL_NOT_RESIDENT';
+  if (response.failed_count) return 'PANE_READ_FAILED';
+  if (response.errors.length) return 'TARGET_READ_FAILED';
+  return 'NO_MATCHING_PANES';
+}
+
 export async function realtimeSnapshot({
   symbols,
   handles,
@@ -745,6 +785,8 @@ export async function realtimeSnapshot({
     snapshots: publicSnapshots,
     errors,
   };
+  const errorCode = classifySnapshotFailure(response);
+  if (errorCode) response.error_code = errorCode;
   // Instrumentation never affects a trading decision or snapshot availability.
   // The worker registry is only a mapping witness, not proof of a requesting client.
   try {
