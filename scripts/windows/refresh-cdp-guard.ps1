@@ -89,6 +89,31 @@ function Wait-GuardHealth {
     return $false
 }
 
+function Release-GuardPromotionTag {
+    param([string]$Tag,[string]$ImageId,[string]$ActiveId)
+    $PreviousExit=$global:LASTEXITCODE
+    $PSNativeCommandUseErrorActionPreference=$false
+    try {
+        if ($Tag -cnotmatch '^dtv-cdp-guard:(?:reviewed|rollback)-[a-f0-9]{12}$' -or
+            $ImageId -cnotmatch '^sha256:[a-f0-9]{64}$' -or $ActiveId -cnotmatch '^sha256:[a-f0-9]{64}$' -or
+            ($Tag -cmatch ':rollback-' -and -not $Tag.EndsWith($ImageId.Substring(7,12)))) { throw 'Unexpected guard cleanup identity.' }
+        if ((Get-GuardPlatformImageId 'dtv-cdp-guard:local' '') -cne $ActiveId -or
+            (Get-GuardPlatformImageId $Tag '') -cne $ImageId) { throw 'Guard image identity changed.' }
+        if ($ImageId -ceq $ActiveId) {
+            # Same image, only remove the alias after checking container references.
+            $Users=@(& docker.exe ps -a --format '{{.Image}}' 2>$null)
+            if ($LASTEXITCODE -ne 0 -or @($Users | Where-Object { $_ -cin @($Tag,"docker.io/library/$Tag","library/$Tag") }).Count) { throw 'Guard alias usage not clear.' }
+        } else {
+            $Users=@(& docker.exe ps -a --filter "ancestor=$ImageId" --format '{{.ID}}' 2>$null)
+            if ($LASTEXITCODE -ne 0 -or @($Users | Where-Object { $_ }).Count) { throw 'Prior guard image still referenced.' }
+        }
+        Invoke-GuardDocker @('image','rm','--no-prune',$Tag) | Out-Null
+        return 'released'
+    } catch { Write-Warning 'Guard promotion tag retained; cleanup not verified.'; return 'retained' }
+    finally { $global:LASTEXITCODE=$PreviousExit }
+}
+
+
 $Head = Assert-CleanGuardCheckout
 $Compose = Join-Path $Repo 'compose.public.yaml'
 $ComposeHash = (Get-FileHash -LiteralPath $Compose -Algorithm SHA256).Hash
@@ -170,7 +195,9 @@ try {
         }
         throw 'Guard promotion failed; previous guard image restored and healthy.'
     }
-    Write-Output "CDP_GUARD_REFRESH_OK image=$CandidateId rollback=$RollbackTag gateway_unchanged=true"
+    $Retention=Release-GuardPromotionTag -Tag $RollbackTag -ImageId $PreviousIndex -ActiveId $CandidateId
+    $ReviewRetention=Release-GuardPromotionTag -Tag $CandidateTag -ImageId $CandidateId -ActiveId $CandidateId
+    Write-Output "CDP_GUARD_REFRESH_OK image=$CandidateId rollback=$Retention review=$ReviewRetention gateway_unchanged=true"
 } finally {
     Remove-Item -LiteralPath $Override.FullName -Force
 }
