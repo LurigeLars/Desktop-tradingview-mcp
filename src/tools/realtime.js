@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { jsonResult } from './_format.js';
-import { realtimeSnapshot } from '../core/realtime.js';
+import { classifySnapshotException, realtimeSnapshot } from '../core/realtime.js';
 import { withTopologyMutationLock } from '../core/topology-lock.js';
 
 export function registerRealtimeTools(server) {
@@ -20,6 +20,6 @@ export function registerRealtimeTools(server) {
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async (args) => {
     try { return jsonResult(await withTopologyMutationLock('realtime_snapshot', () => realtimeSnapshot(args), { timeoutMs: 60_000 })); }
-    catch (err) { return jsonResult({ success: false, error: err.message }, true); }
+    catch (err) { return jsonResult({ success: false, error_code: classifySnapshotException(err), error: err.message }, true); }
   });
 }

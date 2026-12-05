@@ -55,3 +55,36 @@ $Rejected = $false
 try { $null = Get-GuardState } catch { $Rejected = $true }
 if (-not $Rejected) { throw 'Unexpected container identity was accepted.' }
 Write-Output 'CDP_GUARD_INSPECT_REGRESSION_OK'
+
+# Exercise the exact tag release function without a daemon.
+$Fn=$Ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Release-GuardPromotionTag'},$true)
+if (-not $Fn) { throw 'Missing guard tag release function.' }
+. ([scriptblock]::Create($Fn.Extent.Text))
+$script:Active='sha256:'+('a'*64)
+$script:Alias='dtv-cdp-guard:reviewed-'+('b'*12)
+$script:AliasId=$script:Active
+$script:Users=@()
+$script:Released=0
+function Get-GuardPlatformImageId([string]$ImageRef,[string]$Platform) {
+    if ($ImageRef -ceq 'dtv-cdp-guard:local') { return $script:Active }
+    if ($ImageRef -ceq $script:Alias) { return $script:AliasId }
+    throw 'Unexpected tag.'
+}
+function docker.exe {
+    $global:LASTEXITCODE=0
+    if ($args[0] -cne 'ps') { throw 'Unexpected inventory command.' }
+    return $script:Users
+}
+function Invoke-GuardDocker {
+    param([string[]]$DockerArguments)
+    if (($DockerArguments -join ' ') -cne "image rm --no-prune $script:Alias") { throw 'Unsafe cleanup command.' }
+    $script:Released++
+}
+$script:AliasId='sha256:'+('c'*64)
+if ((Release-GuardPromotionTag $script:Alias $script:Active $script:Active) -cne 'retained') { throw 'Changed tag accepted.' }
+$script:AliasId=$script:Active
+$script:Users=@($script:Alias)
+if ((Release-GuardPromotionTag $script:Alias $script:Active $script:Active) -cne 'retained' -or $script:Released -ne 0) { throw 'Used tag removed.' }
+$script:Users=@('dtv-cdp-guard:local')
+if ((Release-GuardPromotionTag $script:Alias $script:Active $script:Active) -cne 'released' -or $script:Released -ne 1) { throw 'Unused alias not released.' }
+$global:LASTEXITCODE=0
