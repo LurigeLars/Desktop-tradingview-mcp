@@ -93,6 +93,31 @@ const FIND_STRATEGY_JS = `
     }
     return unhidden;
   }
+  // #209: TradingView keeps showing the previous report as "completed" for up
+  // to ~1 s after a symbol, timeframe or input change, so a report counts only
+  // once the main series and the strategy have both finished recalculating.
+  function strategyReadiness() {
+    var f = findStrategy();
+    if (!f) return { state: 'no-strategy' };
+    var s = f.strat, ser = null;
+    try { ser = s.series(); } catch (e) {}
+    try { if (ser && (ser.isLoading() || !ser.isCompleted())) return { state: 'pending', reason: 'series_loading' }; } catch (e) {}
+    try { if (s.isLoading() || !s.isCompleted()) return { state: 'pending', reason: 'strategy_calculating' }; } catch (e) {}
+    // Set right after setInputValues, before the recalculation starts.
+    try { var m = s._studyModified; if (m && typeof m.value === 'function' ? m.value() : m) return { state: 'pending', reason: 'inputs_changed' }; } catch (e) {}
+    if (!f.report || !f.report.performance) return { state: 'pending', reason: 'report_missing' };
+    var sym = null, res = null;
+    try { sym = ser.symbol(); res = ser.interval(); } catch (e) {}
+    var token = [s.id(), s._turnaround, sym, res].join('|');
+    return { state: 'ready', token: token, symbol: sym, resolution: res };
+  }
+  // Re-checks, in the same evaluation as the read, that the report is still
+  // the one the settle wait accepted.
+  function settledStrategy(expected) {
+    var r = strategyReadiness();
+    if (r.state !== 'ready' || r.token !== expected) return { error: 'Strategy report changed while reading (' + (r.reason || 'chart or inputs changed') + '). Retry.', error_code: 'STRATEGY_REPORT_CHANGED' };
+    return { found: findStrategy(), chart: { symbol: r.symbol, resolution: r.resolution } };
+  }
 `;
 
 function buildGraphicsJS(collectionName, mapKey, filter) {
@@ -287,11 +312,14 @@ export async function getIndicator({ entity_id }) {
 // #173: TradingView doesn't compute strategy report/orders until the Strategy
 // Tester panel is opened — and never computes one for a hidden strategy.
 // Ensure the panel is open (via bottomWidgetBar), unhide any hidden
-// strategies, and wait for reportData to populate, so the strategy read tools
-// work even when the panel started closed or the strategy was hidden.
-// Returns { status, unhidden } — unhidden lists strategies made visible.
-async function ensureStrategyTesterReady(maxWaitMs = 6000) {
-  const unhidden = await evaluate(`
+// strategies, and wait until the report is settled for the current chart and
+// inputs (#209): the same readiness token seen twice, settleMs apart.
+// Returns { status: ready|no-strategy|timeout, token, reason, unhidden }.
+async function ensureStrategyTesterReady({ maxWaitMs = 20000, settleMs = 750, _deps } = {}) {
+  const run = _deps?.evaluate || evaluate;
+  const sleep = _deps?.sleep || (ms => new Promise(r => setTimeout(r, ms)));
+  const now = _deps?.now || Date.now;
+  const unhidden = await run(`
     (function() {
       ${FIND_STRATEGY_JS}
       try {
@@ -301,33 +329,47 @@ async function ensureStrategyTesterReady(maxWaitMs = 6000) {
       return unhideStrategies();
     })()
   `);
-  const deadline = Date.now() + maxWaitMs;
-  let status = 'timeout';
-  while (Date.now() < deadline) {
-    const ready = await evaluate(`
-      (function() {
-        ${FIND_STRATEGY_JS}
-        var f = findStrategy();
-        if (!f) return 'no-strategy';
-        return f.report && f.report.performance ? 'ready' : 'pending';
-      })()
-    `);
-    if (ready === 'ready' || ready === 'no-strategy') { status = ready; break; }
-    await new Promise(r => setTimeout(r, 500));
+  const deadline = now() + maxWaitMs;
+  let token = null, since = 0, reason = null;
+  while (now() < deadline) {
+    const r = await run(`(function() { ${FIND_STRATEGY_JS} return strategyReadiness(); })()`);
+    if (r?.state === 'no-strategy') return { status: 'no-strategy', token: null, reason: null, unhidden: unhidden || [] };
+    if (r?.state === 'ready' && r.token === token) {
+      if (now() - since >= settleMs) return { status: 'ready', token, reason: null, unhidden: unhidden || [] };
+    } else if (r?.state === 'ready') {
+      token = r.token; since = now();
+    } else {
+      token = null; reason = r?.reason || 'unknown';
+    }
+    await sleep(250);
   }
-  return { status, unhidden: unhidden || [] };
+  return { status: 'timeout', token: null, reason: reason || 'not_settled', unhidden: unhidden || [] };
 }
 
-export async function getStrategyResults() {
-  const ready = await ensureStrategyTesterReady();
-  const results = await evaluate(`
+// Fail closed instead of reading a report that may belong to an earlier
+// symbol, timeframe or input set (#209).
+function strategyNotReady(ready, empty) {
+  if (ready.status === 'ready') return null;
+  const error = ready.status === 'no-strategy'
+    ? 'No strategy found on chart. Add a strategy first (e.g. indicator_add with a "... Strategy" script).'
+    : `Strategy report is not settled for the current chart and inputs (${ready.reason}). Retry when the Strategy Tester has finished recalculating.`;
+  return { success: false, ...empty, error, error_code: ready.status === 'no-strategy' ? 'NO_STRATEGY' : 'STRATEGY_REPORT_NOT_READY',
+    ...(ready.unhidden.length && { unhidden_strategies: ready.unhidden }) };
+}
+
+export async function getStrategyResults({ _deps } = {}) {
+  const run = _deps?.evaluate || evaluate;
+  const ready = await ensureStrategyTesterReady({ _deps });
+  const notReady = strategyNotReady(ready, { metric_count: 0, metrics: {} });
+  if (notReady) return notReady;
+  const results = await run(`
     (function() {
       ${FIND_STRATEGY_JS}
       try {
-        var found = findStrategy();
-        if (!found) return {metrics: {}, source: 'internal_api', error: 'No strategy found on chart. Add a strategy first (e.g. indicator_add with a "... Strategy" script).'};
+        var settled = settledStrategy(${safeString(ready.token)});
+        if (settled.error) return {metrics: {}, source: 'internal_api', error: settled.error, error_code: settled.error_code};
+        var found = settled.found;
         var rd = found.report;
-        if (!rd || !rd.performance) return {metrics: {}, source: 'internal_api', error: 'Strategy report not computed yet. Retry in a few seconds; if it persists, check the Strategy Tester panel is open (ui_open_panel strategy-tester) and the strategy is not hidden on the chart.'};
         var perf = rd.performance;
         var all = perf.all || {};
         // Headline metrics, named to match the Strategy Tester "Key stats".
@@ -355,30 +397,33 @@ export async function getStrategyResults() {
         var clean = {};
         for (var k in metrics) { if (metrics[k] !== null && metrics[k] !== undefined) clean[k] = metrics[k]; }
         var currency = rd.currency || null;
-        return {metrics: clean, currency: currency, strategy: found.name, source: 'internal_api'};
+        return {metrics: clean, currency: currency, strategy: found.name, chart: settled.chart, source: 'internal_api'};
       } catch(e) { return {metrics: {}, source: 'internal_api', error: e.message}; }
     })()
   `);
   return {
     success: Object.keys(results?.metrics || {}).length > 0,
     metric_count: Object.keys(results?.metrics || {}).length,
-    strategy: results?.strategy, currency: results?.currency, source: results?.source,
+    strategy: results?.strategy, currency: results?.currency, chart: results?.chart, source: results?.source,
     metrics: results?.metrics || {},
     ...(ready.unhidden.length && { unhidden_strategies: ready.unhidden, note: 'Strategy was hidden on the chart; it was made visible so the report could compute.' }),
-    error: results?.error,
+    error: results?.error, error_code: results?.error_code,
   };
 }
 
-export async function getTrades({ max_trades } = {}) {
+export async function getTrades({ max_trades, _deps } = {}) {
+  const run = _deps?.evaluate || evaluate;
   const limit = Math.min(max_trades || 20, MAX_TRADES);
-  const ready = await ensureStrategyTesterReady();
-  const trades = await evaluate(`
+  const ready = await ensureStrategyTesterReady({ _deps });
+  const notReady = strategyNotReady(ready, { trade_count: 0, total_orders: 0, trades: [] });
+  if (notReady) return notReady;
+  const trades = await run(`
     (function() {
       ${FIND_STRATEGY_JS}
       try {
-        var found = findStrategy();
-        if (!found) return {trades: [], source: 'internal_api', error: 'No strategy found on chart.'};
-        var strat = found.strat;
+        var settled = settledStrategy(${safeString(ready.token)});
+        if (settled.error) return {trades: [], source: 'internal_api', error: settled.error, error_code: settled.error_code};
+        var strat = settled.found.strat;
         var orders = strat.ordersData(); if (orders && typeof orders.value === 'function') orders = orders.value();
         if (!orders || !Array.isArray(orders)) return {trades: [], source: 'internal_api', total_orders: 0, error: 'Strategy orders not computed yet. Open the Strategy Tester panel (ui_open_panel strategy-tester) and retry.'};
         var total = orders.length;
@@ -400,29 +445,31 @@ export async function getTrades({ max_trades } = {}) {
             });
           }
         }
-        return {trades: result, total_orders: total, source: 'internal_api'};
+        return {trades: result, total_orders: total, chart: settled.chart, source: 'internal_api'};
       } catch(e) { return {trades: [], source: 'internal_api', error: e.message}; }
     })()
   `);
   return {
     success: (trades?.trades?.length || 0) > 0,
     trade_count: trades?.trades?.length || 0, total_orders: trades?.total_orders ?? 0,
-    source: trades?.source, trades: trades?.trades || [],
+    chart: trades?.chart, source: trades?.source, trades: trades?.trades || [],
     ...(ready.unhidden.length && { unhidden_strategies: ready.unhidden, note: 'Strategy was hidden on the chart; it was made visible so orders could compute.' }),
-    error: trades?.error,
+    error: trades?.error, error_code: trades?.error_code,
   };
 }
 
-export async function getEquity() {
-  const ready = await ensureStrategyTesterReady();
-  const equity = await evaluate(`
+export async function getEquity({ _deps } = {}) {
+  const run = _deps?.evaluate || evaluate;
+  const ready = await ensureStrategyTesterReady({ _deps });
+  const notReady = strategyNotReady(ready, { data_points: 0, data: [] });
+  if (notReady) return notReady;
+  const equity = await run(`
     (function() {
       ${FIND_STRATEGY_JS}
       try {
-        var found = findStrategy();
-        if (!found) return {data: [], source: 'internal_api', error: 'No strategy found on chart.'};
-        var rd = found.report;
-        if (!rd) return {data: [], source: 'internal_api', error: 'Strategy report not computed yet. Open the Strategy Tester panel and retry.'};
+        var settled = settledStrategy(${safeString(ready.token)});
+        if (settled.error) return {data: [], source: 'internal_api', error: settled.error, error_code: settled.error_code};
+        var rd = settled.found.report;
         // buyHold is the per-bar account curve; the equity curve is built from
         // filledOrders' cumulative P&L in reportData.
         var curve = rd.equity || rd.equityChart || null;
@@ -440,7 +487,7 @@ export async function getEquity() {
     data_points: equity?.data?.length || 0, source: equity?.source, data: equity?.data || [],
     buy_hold_points: equity?.buy_hold_points, note: equity?.note,
     ...(ready.unhidden.length && { unhidden_strategies: ready.unhidden }),
-    error: equity?.error,
+    error: equity?.error, error_code: equity?.error_code,
   };
 }
 

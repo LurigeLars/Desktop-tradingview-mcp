@@ -3,7 +3,7 @@
  */
 import { evaluate, getClient } from '../connection.js';
 import { setSymbol, setTimeframe, getState } from './chart.js';
-import { getOhlcv } from './data.js';
+import { getOhlcv, getStrategyResults } from './data.js';
 import { matchesChartSeriesIdentity } from './quote-identity.js';
 import { writeFileSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
@@ -17,6 +17,7 @@ export async function batchRun({ symbols, timeframes, action, delay_ms, ohlcv_co
   const changeTimeframe = _deps.setTimeframe || setTimeframe;
   const readState = _deps.getState || getState;
   const readOhlcv = _deps.getOhlcv || getOhlcv;
+  const readStrategy = _deps.getStrategyResults || getStrategyResults;
   const runEval = _deps.evaluate || evaluate;
   const sleep = _deps.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
   const interval = value => String(value || '').replace(/^1([DWM])$/, '$1');
@@ -95,21 +96,14 @@ export async function batchRun({ symbols, timeframes, action, delay_ms, ohlcv_co
             truncated: data.truncated, last_bar: data.bars.at(-1),
           };
         } else if (action === 'get_strategy_results') {
-          await new Promise(r => setTimeout(r, 1000));
-          actionResult = await runEval(`
-            (function() {
-              var metrics = {};
-              var panel = document.querySelector('[data-name="backtesting"]') || document.querySelector('[class*="strategyReport"]');
-              if (!panel) return { error: 'Strategy Tester not found' };
-              var items = panel.querySelectorAll('[class*="reportItem"], [class*="metric"]');
-              items.forEach(function(item) {
-                var label = item.querySelector('[class*="label"]');
-                var value = item.querySelector('[class*="value"]');
-                if (label && value) metrics[label.textContent.trim()] = value.textContent.trim();
-              });
-              return { metric_count: Object.keys(metrics).length, metrics: metrics };
-            })()
-          `);
+          // Same settled report reader as data_get_strategy_results (#209).
+          const report = await readStrategy();
+          if (!report.success) throw new Error(report.error || 'No strategy results returned');
+          if (!matchesChartSeriesIdentity(symbol, report.chart?.symbol)
+              || (tf && interval(report.chart?.resolution) !== interval(tf))) {
+            throw new Error('Strategy report identity mismatch: ' + report.chart?.symbol + '/' + report.chart?.resolution);
+          }
+          actionResult = { chart: report.chart, strategy: report.strategy, currency: report.currency, metric_count: report.metric_count, metrics: report.metrics };
         } else {
           throw new Error('Unsupported batch action: ' + action);
         }
