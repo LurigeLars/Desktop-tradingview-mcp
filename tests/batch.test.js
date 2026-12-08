@@ -56,6 +56,17 @@ describe('batch OHLCV identity and failure gates', () => {
     assert.match(result.results[0].error, /identity mismatch/);
   });
 
+  it('reads strategy results through the settled reader and checks their chart', async () => {
+    const { deps } = harness();
+    deps.getStrategyResults = async () => ({ success: true, chart: { symbol: 'BATS:NVDA', resolution: '1D' }, strategy: 'S', metric_count: 1, metrics: { net_profit: 5 } });
+    const ok = await batchRun({ symbols: ['NASDAQ:NVDA'], timeframes: ['D'], action: 'get_strategy_results', delay_ms: 0, _deps: deps });
+    assert.equal(ok.successful, 1);
+    assert.equal(ok.results[0].result.metrics.net_profit, 5);
+    deps.getStrategyResults = async () => ({ success: true, chart: { symbol: 'BATS:MSFT', resolution: '1D' }, metrics: { net_profit: 5 } });
+    const bad = await batchRun({ symbols: ['NASDAQ:NVDA'], timeframes: ['D'], action: 'get_strategy_results', delay_ms: 0, _deps: deps });
+    assert.match(bad.results[0].error, /identity mismatch/);
+  });
+
   it('rejects unknown actions instead of reporting success', async () => {
     await assert.rejects(batchRun({ symbols: ['NVDA'], action: 'export_data' }), /Unsupported batch action/);
   });
